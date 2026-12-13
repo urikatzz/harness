@@ -4,6 +4,7 @@
 use crate::audit;
 use crate::context;
 use crate::error::{Error, Result};
+use crate::guard::Found;
 use crate::interrupt;
 use crate::permissions::{Decision, Policy};
 use crate::prompt::call_format;
@@ -44,6 +45,8 @@ pub enum Event<'a> {
     CompactFailed { error: String },
     /// The configured verify tool ran after file changes.
     Verify { ok: bool, output: &'a str },
+    /// Secrets or PII were replaced before the model saw them (`place`: user, reply, tool_result).
+    Redacted { place: &'a str, found: &'a Found },
     /// The audit log could not be written.
     AuditFailed { error: String },
     /// A tool step (run, denied, invalid call or failed verify) is in the history; a good
@@ -88,30 +91,67 @@ fn tool_result(name: &str, output: &str, trusted: bool) -> Message {
     Message::tool_result(format!("<tool_result name=\"{name}\">\n{}\n</tool_result>", neutralize(&cap(output))), trusted)
 }
 
+/// Tokens a session has used so far, checked against `max_session_tokens` before each model request.
+/// The caller keeps one per session; a fresh one starts the count at zero.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    pub used_tokens: u64,
+}
+
+impl Budget {
+    /// Fails once the session has used its allowance; the request is not sent.
+    fn check(&self, policy: &Policy) -> Result<()> {
+        match policy.max_session_tokens {
+            Some(limit) if self.used_tokens >= limit => Err(format!(
+                "session token budget used up ({} of {limit} tokens); start a new session or raise max_session_tokens",
+                self.used_tokens
+            ).into()),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Runs one user turn to completion: model → tool → model … → final answer.
 /// `history` already ends with the user's message and gets every step appended.
+/// The token budget covers only this turn; use [`run_turn_in_session`] to carry it across turns.
 pub fn run_turn(
     provider: &dyn Provider,
     tb: &Toolbox,
     policy: &Policy,
     history: &mut Vec<Message>,
-    mut on_event: impl FnMut(Event),
+    on_event: impl FnMut(Event),
     // Asked when a call needs a human yes: (tool, args, reason) -> approved?
-    mut approve: impl FnMut(&str, &Value, &str) -> bool,
+    approve: impl FnMut(&str, &Value, &str) -> bool,
 ) -> Result<String> {
-    run_turn_with(provider, tb, policy, history, &mut on_event, &mut approve, Waits::REAL)
+    run_turn_in_session(provider, tb, policy, history, &mut Budget::default(), on_event, approve)
 }
 
+/// [`run_turn`] with a token count kept by the caller for the whole session.
+pub fn run_turn_in_session(
+    provider: &dyn Provider,
+    tb: &Toolbox,
+    policy: &Policy,
+    history: &mut Vec<Message>,
+    budget: &mut Budget,
+    mut on_event: impl FnMut(Event),
+    mut approve: impl FnMut(&str, &Value, &str) -> bool,
+) -> Result<String> {
+    run_turn_with(provider, tb, policy, history, budget, &mut on_event, &mut approve, Waits::REAL)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_turn_with(
     provider: &dyn Provider,
     tb: &Toolbox,
     policy: &Policy,
     history: &mut Vec<Message>,
+    budget: &mut Budget,
     on_event: &mut dyn FnMut(Event),
     approve: &mut dyn FnMut(&str, &Value, &str) -> bool,
     waits: Waits,
 ) -> Result<String> {
-    Turn { provider, tb, policy, history, on_event, approve, waits, changed: false, verify_failures: 0 }.run()
+    let deadline = policy.max_turn.map(|limit| (Instant::now() + limit, limit));
+    Turn { provider, tb, policy, history, budget, deadline, on_event, approve, waits, changed: false, verify_failures: 0 }.run()
 }
 
 /// How the retry loop waits between attempts; injected so tests don't sleep.
@@ -142,6 +182,9 @@ struct Turn<'a> {
     tb: &'a Toolbox,
     policy: &'a Policy,
     history: &'a mut Vec<Message>,
+    budget: &'a mut Budget,
+    /// When the turn must stop, and the configured limit for the message.
+    deadline: Option<(Instant, Duration)>,
     on_event: &'a mut dyn FnMut(Event),
     approve: &'a mut dyn FnMut(&str, &Value, &str) -> bool,
     waits: Waits,
@@ -153,7 +196,9 @@ struct Turn<'a> {
 impl Turn<'_> {
     fn run(mut self) -> Result<String> {
         let max_steps = self.policy.max_steps();
+        self.redact_history();
         for _ in 0..max_steps {
+            self.check_deadline()?;
             let reply = self.ask_model()?;
             match parse_call(&reply) {
                 Ok(Some((name, args))) => self.call_tool(&name, &args),
@@ -165,8 +210,63 @@ impl Turn<'_> {
         Err(format!("stopped after {max_steps} steps without a final answer; the work so far is kept, say \"continue\" to go on").into())
     }
 
+    /// Stops between steps once the turn has run past `max_turn_seconds`; the work so far is kept.
+    fn check_deadline(&self) -> Result<()> {
+        match self.deadline {
+            Some((at, limit)) if Instant::now() >= at => Err(format!(
+                "stopped at the {}s turn time limit; the work so far is kept, say \"continue\" to go on",
+                limit.as_secs()
+            ).into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Redacts the user's messages (and anything older, e.g. a resumed session) before the model
+    /// sees them. The system prompt is company-written and left alone. Already redacted text is unchanged.
+    fn redact_history(&mut self) {
+        let mut found = Found::new();
+        for message in self.history.iter_mut().filter(|m| m.role != crate::provider::Role::System) {
+            let (clean, hits) = self.policy.redactor.redact(&message.content);
+            if hits.is_empty() { continue; }
+            message.content = clean;
+            for (kind, n) in hits { *found.entry(kind).or_default() += n; }
+        }
+        self.report_redaction("user", &found);
+    }
+
+    /// Redacts one piece of text on its way into the history, recording what was found.
+    fn redact(&mut self, place: &str, text: &str) -> String {
+        let (clean, found) = self.policy.redactor.redact(text);
+        self.report_redaction(place, &found);
+        clean
+    }
+
+    fn report_redaction(&mut self, place: &str, found: &Found) {
+        if found.is_empty() { return; }
+        (self.on_event)(Event::Redacted { place, found });
+        // Kinds and counts only: the audit log must not hold the values it hides.
+        self.log("redacted", json!({"place": place, "kinds": found}));
+    }
+
+    /// A tool result block with its output redacted.
+    fn result(&mut self, name: &str, output: &str, trusted: bool) -> Message {
+        let clean = self.redact("tool_result", output);
+        tool_result(name, &clean, trusted)
+    }
+
+    /// Adds a request's tokens to the session count. Backends that don't report usage are estimated
+    /// at ~4 characters a token, so the budget still holds for them.
+    fn count_tokens(&mut self, reply: &Reply) {
+        let used = match reply.usage {
+            Some(usage) => usage.input_tokens + usage.output_tokens,
+            None => (context::estimate_tokens(self.history) + reply.text.len() / 4) as u64,
+        };
+        self.budget.used_tokens = self.budget.used_tokens.saturating_add(used);
+    }
+
     /// Summarizes old history if needed, then gets and records the model's next reply.
     fn ask_model(&mut self) -> Result<String> {
+        self.budget.check(self.policy)?;
         let before = context::estimate_tokens(self.history);
         match context::compact_if_needed(self.provider, self.history) {
             Ok(true) => (self.on_event)(Event::Compacted { before, after: context::estimate_tokens(self.history) }),
@@ -176,9 +276,13 @@ impl Turn<'_> {
         let started = Instant::now();
         let (reply, attempts) = self.request();
         self.log_model_call(&reply, attempts, started.elapsed());
-        let Reply { text, reasoning, .. } = reply?;
-        if let Some(text) = &reasoning {
-            (self.on_event)(Event::Reasoning { text });
+        let reply = reply?;
+        self.count_tokens(&reply);
+        // Redacted before parsing, so a leaked secret never reaches tool arguments either.
+        let text = self.redact("reply", &reply.text);
+        if let Some(reasoning) = &reply.reasoning {
+            let reasoning = self.redact("reply", reasoning);
+            (self.on_event)(Event::Reasoning { text: &reasoning });
         }
         self.history.push(Message::assistant(text.clone()));
         Ok(text)
@@ -243,9 +347,10 @@ impl Turn<'_> {
             return Err(format!("verification still failing after {MAX_VERIFY} attempts: {}", output.lines().next().unwrap_or("")).into());
         }
         // `changed` stays set, so the next answer is verified again.
-        self.history.push(tool_result("verify", &format!(
+        let message = self.result("verify", &format!(
             "Your changes failed verification ({verify}). Fix the problems, then answer again.\n{output}"
-        ), false));
+        ), false);
+        self.history.push(message);
         self.checkpoint();
         Ok(false)
     }
@@ -268,7 +373,7 @@ impl Turn<'_> {
         let message = match (tool, self.decide(tool, name, args)) {
             (Some(tool), None) => {
                 let (output, ok) = self.execute(tool, args);
-                tool_result(name, &output, ok && tool.trusted_output())
+                self.result(name, &output, ok && tool.trusted_output())
             }
             (_, refusal) => {
                 let why = refusal.unwrap_or_else(|| format!("no tool `{name}`"));
@@ -551,7 +656,7 @@ mod tests {
     fn run_without_waiting(provider: &Scripted, tb: &Toolbox, policy: &Policy, history: &mut Vec<Message>) -> (Result<String>, Vec<(u32, std::time::Duration, String)>) {
         let mut retries = vec![];
         let waits = Waits { sleep: |_| Ok(()), jitter: || 0.0 };
-        let result = run_turn_with(provider, tb, policy, history, &mut |ev| {
+        let result = run_turn_with(provider, tb, policy, history, &mut Budget::default(), &mut |ev| {
             if let Event::Retry { attempt, wait, error } = ev { retries.push((attempt, wait, error.to_string())) }
         }, &mut |_, _, _| true, waits);
         (result, retries)
@@ -594,7 +699,7 @@ mod tests {
     fn ctrl_c_during_a_wait_ends_the_turn() {
         let provider = Scripted::new([http_error(Some(429), "HTTP 429: busy"), reply("unused")]);
         let waits = Waits { sleep: |_| Err(crate::error::Error::Cancelled), jitter: || 0.0 };
-        let result = run_turn_with(&provider, &Toolbox::default(), &Policy::default(), &mut vec![Message::user("hi")], &mut |_| {}, &mut |_, _, _| true, waits);
+        let result = run_turn_with(&provider, &Toolbox::default(), &Policy::default(), &mut vec![Message::user("hi")], &mut Budget::default(), &mut |_| {}, &mut |_, _, _| true, waits);
         assert!(matches!(result, Err(crate::error::Error::Cancelled)));
         assert_eq!(provider.requests.get(), 1);
     }
@@ -611,7 +716,7 @@ mod tests {
         ]);
         let mut history = vec![Message::user("go")];
         let mut checkpoints = vec![];
-        run_turn_with(&provider, &tb, &policy, &mut history, &mut |ev| {
+        run_turn_with(&provider, &tb, &policy, &mut history, &mut Budget::default(), &mut |ev| {
             if let Event::Checkpoint { history } = ev { checkpoints.push((history.len(), history.last().unwrap().content.clone())) }
         }, &mut |_, _, _| true, Waits { sleep: |_| Ok(()), jitter: || 0.0 }).unwrap();
         assert_eq!(checkpoints.len(), 3);
@@ -676,7 +781,7 @@ mod tests {
         let (tb, policy) = (Toolbox::load(dir.path()), Policy::load(dir.path(), None).unwrap());
         let provider = Scripted::new([reply("answer")]);
         let mut audit_errors = 0;
-        let result = run_turn_with(&provider, &tb, &policy, &mut vec![Message::user("hi")],
+        let result = run_turn_with(&provider, &tb, &policy, &mut vec![Message::user("hi")], &mut Budget::default(),
             &mut |ev| if let Event::AuditFailed { .. } = ev { audit_errors += 1 }, &mut |_, _, _| true, Waits { sleep: |_| Ok(()), jitter: || 0.0 });
         assert_eq!(result.unwrap(), "answer");
         assert_eq!(audit_errors, 1);
@@ -700,5 +805,80 @@ mod tests {
         assert_eq!(reply, "all good");
         assert_eq!(bad, 1);
         assert!(history.iter().any(|m| m.content.contains("invalid_call") && m.content.contains("Nothing was run")));
+    }
+
+    #[test]
+    fn secrets_in_user_text_tool_output_and_replies_never_reach_history() {
+        let dir = project(r#"{"mode":"yolo"}"#);
+        std::fs::write(dir.path().join("cfg.txt"), "DB_PASSWORD=hunter2222\nowner: dana@example.com").unwrap();
+        let (tb, policy) = (Toolbox::load(dir.path()), Policy::load(dir.path(), None).unwrap());
+        let provider = Scripted::new([
+            reply(r#"<tool_call>{"name":"read_file","args":{"path":"cfg.txt"}}</tool_call>"#),
+            reply("Your key AKIAABCDEFGHIJKLMNOP is set."),
+        ]);
+        let mut history = vec![Message::system("system: keep me"), Message::user("my key is sk-ant-abcdefghijklmnopqrstuv")];
+        let mut places = vec![];
+        let answer = run_turn(&provider, &tb, &policy, &mut history,
+            |ev| if let Event::Redacted { place, .. } = ev { places.push(place.to_string()) }, |_, _, _| true).unwrap();
+        assert_eq!(answer, "Your key [REDACTED:aws_key] is set.");
+        assert_eq!(places, ["user", "tool_result", "reply"]);
+        let all: String = history.iter().map(|m| m.content.as_str()).collect();
+        for leaked in ["sk-ant-", "hunter2222", "dana@example.com", "AKIA"] { assert!(!all.contains(leaked), "{leaked} in {all}"); }
+        assert!(all.contains("DB_PASSWORD=[REDACTED:password]"));
+        assert_eq!(history[0].content, "system: keep me");
+        // The audit log names the kinds, never the values.
+        let lines = audit_lines(&dir, "redacted");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[1]["kinds"], json!({"email": 1, "password": 1}));
+        assert!(!std::fs::read_to_string(crate::audit::path(&tb.layout().data)).unwrap().contains("hunter2222"));
+    }
+
+    #[test]
+    fn the_session_token_budget_stops_the_next_request() {
+        let mut policy = Policy::default();
+        policy.max_session_tokens = Some(100);
+        let provider = Scripted::new([
+            reply_with_usage("first", 60, 10),
+            reply_with_usage("second", 25, 10),
+            reply("never sent"),
+        ]);
+        let mut budget = Budget::default();
+        for expected in ["first", "second"] {
+            let mut history = vec![Message::user("hi")];
+            let answer = run_turn_in_session(&provider, &Toolbox::default(), &policy, &mut history, &mut budget, |_| {}, |_, _, _| true);
+            assert_eq!(answer.unwrap(), expected);
+        }
+        assert_eq!(budget.used_tokens, 105);
+        let err = run_turn_in_session(&provider, &Toolbox::default(), &policy, &mut vec![Message::user("hi")], &mut budget, |_| {}, |_, _, _| true).unwrap_err();
+        assert!(err.to_string().starts_with("session token budget used up (105 of 100 tokens)"), "{err}");
+        assert_eq!(provider.requests.get(), 2);
+    }
+
+    #[test]
+    fn backends_without_usage_are_counted_by_estimate() {
+        let provider = Scripted::new([reply("12345678")]);
+        let mut budget = Budget::default();
+        let mut history = vec![Message::user("abcdefgh")];
+        run_turn_in_session(&provider, &Toolbox::default(), &Policy::default(), &mut history, &mut budget, |_| {}, |_, _, _| true).unwrap();
+        // History before the reply: 8/4 + 4 = 6; reply: 8/4 = 2.
+        assert_eq!(budget.used_tokens, 8);
+    }
+
+    #[test]
+    fn a_turn_stops_between_steps_after_its_time_limit_and_keeps_its_work() {
+        struct Slow;
+        impl Provider for Slow {
+            fn complete(&self, _: &[Message]) -> Result<String> {
+                std::thread::sleep(Duration::from_millis(1100));
+                Ok(r#"<tool_call>{"name":"nope","args":{}}</tool_call>"#.into())
+            }
+        }
+        let mut policy = Policy::default();
+        policy.max_turn = Some(Duration::from_secs(1));
+        let mut history = vec![Message::user("hi")];
+        let err = run_turn(&Slow, &Toolbox::default(), &policy, &mut history, |_| {}, |_, _, _| true).unwrap_err();
+        assert_eq!(err.to_string(), "stopped at the 1s turn time limit; the work so far is kept, say \"continue\" to go on");
+        // The slow step finished and was kept; no second request was sent.
+        assert_eq!(history.len(), 3);
     }
 }

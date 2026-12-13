@@ -5,7 +5,7 @@ use crate::spinner::Spinner;
 use crate::input::{resolve, LineEditor, Read};
 use crate::Result;
 use std::process::Command as Shell;
-use umango_core::agent::{self, Event};
+use umango_core::agent::{self, Budget, Event};
 use umango_core::session::{self, Session};
 use umango_core::{catalog, context, prompt};
 use umango_core::{Layout, Message, Policy, Provider, Selection, Toolbox};
@@ -74,6 +74,8 @@ pub struct Repl {
     /// Project, company setup, this user's data and the shared memory repo.
     layout: Layout,
     session: Session,
+    /// Tokens this conversation has used; restarts with the history.
+    budget: Budget,
 }
 
 impl Repl {
@@ -82,7 +84,7 @@ impl Repl {
         let provider = factory(&selection)?;
         let layout = umango_core::layout().clone();
         let session = Session::new(&layout.data);
-        let mut repl = Self { factory, provider, selection, history: Vec::new(), toolbox: Toolbox::default(), policy: Policy::default(), role, layout, session };
+        let mut repl = Self { factory, provider, selection, history: Vec::new(), toolbox: Toolbox::default(), policy: Policy::default(), role, layout, session, budget: Budget::default() };
         repl.reload();
         if resume_latest {
             match session::list(&repl.layout.data).first() {
@@ -177,6 +179,7 @@ impl Repl {
 
     fn reset_history(&mut self) {
         self.history = prompt::conversation(&self.toolbox, &self.policy);
+        self.budget = Budget::default();
     }
 
     pub fn run(&mut self) -> Result<()> {
@@ -230,7 +233,7 @@ impl Repl {
     fn chat(&mut self, text: &str) {
         self.history.push(Message::user(text));
         let mut spinner: Option<Spinner> = None;
-        let result = agent::run_turn(self.provider.as_ref(), &self.toolbox, &self.policy, &mut self.history, |ev| {
+        let result = agent::run_turn_in_session(self.provider.as_ref(), &self.toolbox, &self.policy, &mut self.history, &mut self.budget, |ev| {
             // Any event means the model answered: clear the spinner before printing.
             spinner = None;
             match ev {
@@ -250,6 +253,10 @@ impl Repl {
                 Event::Verify { ok, output } => {
                     let first = output.lines().next().unwrap_or("");
                     if ok { println!("{DIM}✓ verified{RESET}") } else { println!("{RED}✗ verify failed: {first}{RESET}") }
+                }
+                Event::Redacted { place, found } => {
+                    let kinds: Vec<String> = found.iter().map(|(kind, n)| format!("{kind}×{n}")).collect();
+                    println!("{DIM}  ⊘ redacted from {place}: {}{RESET}", kinds.join(", "));
                 }
                 Event::AuditFailed { error } => println!("{RED}  audit log: {error}{RESET}"),
                 Event::Checkpoint { history } => save_session(&self.session, history),
@@ -290,6 +297,12 @@ impl Repl {
             umango_core::permissions::Mode::Yolo => "yolo — tools run without asking",
         };
         println!("  {BOLD}mode{RESET}  {mode}");
+        let tokens = match p.max_session_tokens {
+            Some(limit) => format!("{} of {limit} used", self.budget.used_tokens),
+            None => format!("{} used, no limit", self.budget.used_tokens),
+        };
+        println!("  {BOLD}tokens{RESET}  {tokens}");
+        if let Some(limit) = p.max_turn { println!("  {BOLD}turn limit{RESET}  {}s", limit.as_secs()); }
         let available: Vec<&str> = self.toolbox.available(p).map(|t| t.name()).collect();
         for t in self.toolbox.tools() {
             let ok = available.contains(&t.name());
@@ -515,6 +528,7 @@ mod tests {
             role: None,
             layout: Layout::single(&home),
             session: Session::new(&home),
+            budget: Budget::default(),
         };
         repl.chat("write the result");
         // While the model was still working, the session already ended with the tool result.
@@ -540,6 +554,7 @@ mod tests {
             role: None,
             layout: Layout::single(&home),
             session: Session::new(&home),
+            budget: Budget::default(),
         };
         repl.chat("write the result");
         assert_eq!(std::fs::read_to_string(home.join("result.txt")).unwrap(), "done");

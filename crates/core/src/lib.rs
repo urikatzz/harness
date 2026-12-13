@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod context;
 pub mod error;
 pub mod eval;
+pub mod guard;
 pub mod interrupt;
 pub mod layout;
 pub mod memory;

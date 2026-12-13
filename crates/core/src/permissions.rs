@@ -13,7 +13,11 @@
 //!   },
 //!   "verify": "run_checks",               // tool run after file changes, before the answer
 //!   "trust_tool_output": false,           // true: yolo stays yolo after reading tool output
-//!   "max_steps": 50                       // model replies allowed in one turn (default 50)
+//!   "max_steps": 50,                      // model replies allowed in one turn (default 50)
+//!   "max_turn_seconds": 600,              // a turn stops at the next step after this long
+//!   "max_session_tokens": 2000000,        // input + output tokens one session may use
+//!   "redact_pii": true,                   // also redact emails, phone and card numbers (secrets always)
+//!   "redact_patterns": {"ticket": "ACME-\\d+"} // extra kinds to redact; see `guard`
 //! }
 //!
 //! Built in, whatever the file says: `write_file` and `edit_file` may never touch `sessions/`, `logs/`
@@ -24,6 +28,7 @@
 //! With roles defined, an unknown or missing role gets no tools.
 
 use crate::error::{Error, Result};
+use crate::guard::Redactor;
 use crate::tools::{Access, Gate, Tool};
 use serde::Deserialize;
 use serde_json::Value;
@@ -98,6 +103,14 @@ struct PolicyFile {
     trust_tool_output: bool,
     /// Model replies allowed in one turn.
     max_steps: Option<u64>,
+    /// Wall-clock limit for one turn, checked between steps.
+    max_turn_seconds: Option<u64>,
+    /// Input + output tokens one session may use.
+    max_session_tokens: Option<u64>,
+    #[serde(default = "yes")]
+    redact_pii: bool,
+    #[serde(default)]
+    redact_patterns: BTreeMap<String, String>,
     /// Roles that may write company memory.
     #[serde(default)]
     owners: Vec<String>,
@@ -123,6 +136,12 @@ pub struct Policy {
     /// Skip the extra approval for side-effecting calls after tool output entered the chat.
     pub trust_tool_output: bool,
     max_steps: Option<usize>,
+    /// Wall-clock limit for one turn; None = no limit.
+    pub max_turn: Option<std::time::Duration>,
+    /// Tokens one session may use; None = no limit.
+    pub max_session_tokens: Option<u64>,
+    /// Hides secrets and PII from the model.
+    pub redactor: Redactor,
     owners: Vec<String>,
 }
 
@@ -148,6 +167,13 @@ impl Policy {
         if file.max_steps == Some(0) {
             return Err(Error::config("max_steps must be 1 or more"));
         }
+        if file.max_turn_seconds == Some(0) {
+            return Err(Error::config("max_turn_seconds must be 1 or more"));
+        }
+        if file.max_session_tokens == Some(0) {
+            return Err(Error::config("max_session_tokens must be 1 or more"));
+        }
+        let redactor = Redactor::new(file.redact_pii, &file.redact_patterns)?;
         let allowed = file.roles.as_ref().map(|roles| role.as_deref().and_then(|r| roles.get(r)).cloned().unwrap_or_default());
         Ok(Policy {
             root,
@@ -161,6 +187,9 @@ impl Policy {
             verify: file.verify,
             trust_tool_output: file.trust_tool_output,
             max_steps: file.max_steps.map(|n| n as usize),
+            max_turn: file.max_turn_seconds.map(std::time::Duration::from_secs),
+            max_session_tokens: file.max_session_tokens,
+            redactor,
             owners: file.owners,
         })
     }
@@ -334,6 +363,23 @@ mod tests {
         assert!(matches!(check(&p, "read_file", json!({"path": "secrets/key.txt"})), Decision::Deny(_)));
         // Evals still see every call.
         assert_eq!(check(&p.for_eval(), "read_file", json!({"path": "a.txt"})), Decision::Ask(ASK_MODE.into()));
+    }
+
+    #[test]
+    fn limits_and_redaction_load_and_reject_bad_values() {
+        let p = Policy::default();
+        assert_eq!((p.max_turn, p.max_session_tokens), (None, None));
+        assert_eq!(p.redactor.redact("a@b.io").0, "[REDACTED:email]");
+        let (_dir, p) = policy_with(r#"{"max_turn_seconds":5,"max_session_tokens":100,"redact_pii":false,"redact_patterns":{"ticket":"ACME-\\d+"}}"#);
+        assert_eq!(p.max_turn, Some(std::time::Duration::from_secs(5)));
+        assert_eq!(p.max_session_tokens, Some(100));
+        assert_eq!(p.redactor.redact("a@b.io ACME-7").0, "a@b.io [REDACTED:ticket]");
+        for bad in [r#"{"max_turn_seconds":0}"#, r#"{"max_session_tokens":0}"#, r#"{"max_session_tokens":-1}"#,
+                    r#"{"redact_pii":"no"}"#, r#"{"redact_patterns":{"x":"("}}"#, r#"{"redact_patterns":["x"]}"#] {
+            let dir = crate::test_support::TestDir::new();
+            std::fs::write(dir.path().join("permissions.json"), bad).unwrap();
+            assert!(Policy::load(dir.path(), None).is_err(), "{bad}");
+        }
     }
 
     #[test]
